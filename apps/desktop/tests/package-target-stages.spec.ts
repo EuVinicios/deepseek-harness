@@ -33,6 +33,7 @@ const buildCaptureHelper = '--dir packages/computer-use/app-cast run build:nativ
 // Keep the real orchestration and manifest reads; this suite owns no release directories or subprocesses.
 vi.mock('node:fs', async importOriginal => ({
   ...await importOriginal<typeof import('node:fs')>(),
+  existsSync: vi.fn((path: string) => path.startsWith('/usr/lib/x86_64-linux-gnu/')),
   rmSync: vi.fn(), mkdirSync: vi.fn(), writeFileSync: vi.fn(), renameSync: vi.fn(), appendFileSync: vi.fn(),
 }))
 
@@ -64,6 +65,15 @@ it.each([false, true])('smokes the local Linux payload after packaging with dir=
     'exec tsx scripts/smoke-packaged-runtime.ts --unsigned',
   ])
   expect(writeFileSync).not.toHaveBeenCalled()
+})
+
+it('isolates the Linux zstd workaround to the AppImage builder and preserves existing preloads', async () => {
+  const { run } = supervisor()
+  await packageTarget(parseDesktopPackageInvocation(['--unsigned'], 'linux', 'x64'), { LD_PRELOAD: '/test.so' }, run)
+  for (const [stage, , , options] of run.run.mock.calls) {
+    expect(options.env.LD_PRELOAD).toBe(stage.startsWith('exec electron-builder')
+      ? '/usr/lib/x86_64-linux-gnu/libzstd.so.1:/test.so' : '/test.so')
+  }
 })
 
 it('builds the official Linux AppImage and records its selected feed after smoke', async () => {

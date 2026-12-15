@@ -1,7 +1,7 @@
 /** Build one release target with matching Electron and dsh architecture. */
 
 import { spawn } from 'node:child_process'
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
 import { join, resolve } from 'node:path'
 import {
@@ -449,6 +449,13 @@ export async function packageTarget(
   }
   const downloadEnv = macOSDownloadEnvironment(targetEnv, mac?.downloadProxy)
   const electronBuilderEnv = desktopElectronBuilderEnvironment(downloadEnv, invocation.unsigned)
+  // AppImage tools 1.0.3 prepend zstd 1.3.3 before calling the system basename.
+  // On Ubuntu with libcrypto.so.4 this hides ZSTD_compressStream2 from coreutils.
+  const systemZstd = '/usr/lib/x86_64-linux-gnu/libzstd.so.1'
+  if (target.name === 'linux-x64' && invocation.unsigned && !invocation.directory
+    && existsSync('/usr/lib/x86_64-linux-gnu/libcrypto.so.4') && existsSync(systemZstd)) {
+    electronBuilderEnv.LD_PRELOAD = [systemZstd, electronBuilderEnv.LD_PRELOAD].filter(Boolean).join(':')
+  }
   if (target.platform === 'win32') {
     electronBuilderEnv.ELECTRON_BUILDER_COMPRESSION_LEVEL = String(resolveWindowsPackageSettings(environment).compressionLevel)
   }
