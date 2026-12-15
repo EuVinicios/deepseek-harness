@@ -14,18 +14,35 @@ export function assertNever(value: never, context?: string): never {
   throw new Error(`unreachable variant${context ? ` in ${context}` : ''}: ${rendered}`)
 }
 
+/**
+ * The verdict per prototype object, for each intrinsic name it may claim. Prototypes are shared
+ * across every instance of a JSON tree, so one check serves the whole walk instead of one per node.
+ */
+const intrinsicConstructors = new WeakMap<object, Partial<Record<'Array' | 'Object', boolean>>>()
+
 /** Whether a realm-owned intrinsic prototype has a native constructor matching this engine's representation. */
 function hasIntrinsicConstructor(prototype: object, name: 'Array' | 'Object'): boolean {
+  let cached = intrinsicConstructors.get(prototype)
+  if (cached === undefined) {
+    cached = {}
+    intrinsicConstructors.set(prototype, cached)
+  }
+  const verdict = cached[name]
+  if (verdict !== undefined) return verdict
+  let result = false
   const descriptor = Object.getOwnPropertyDescriptor(prototype, 'constructor')
   const constructor: unknown = descriptor?.value
-  if (typeof constructor !== 'function') return false
-  try {
-    return constructor.name === name
-      && constructor.prototype === prototype
-      && Function.prototype.toString.call(constructor) === Function.prototype.toString.call(name === 'Array' ? Array : Object)
-  } catch {
-    return false
+  if (typeof constructor === 'function') {
+    try {
+      result = constructor.name === name
+        && constructor.prototype === prototype
+        && Function.prototype.toString.call(constructor) === Function.prototype.toString.call(name === 'Array' ? Array : Object)
+    } catch {
+      result = false
+    }
   }
+  cached[name] = result
+  return result
 }
 
 /** Whether a candidate is this or another realm's intrinsic `Object.prototype`. */

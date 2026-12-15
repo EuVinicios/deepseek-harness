@@ -11,8 +11,9 @@ while [ -L "$launcher" ]; do
   esac
 done
 resources=$(CDPATH= cd -- "$(dirname -- "$launcher")/../../.." && pwd -P)
+archive=app.asar
 case "$(uname -s)" in
-  Linux) executable="$resources/../deepseek-harness" ;;
+  Linux) executable="$resources/../deepseek-harness"; archive=app.asar.unpacked ;;
   *) executable="$resources/../MacOS/DeepSeek Harness" ;;
 esac
-ELECTRON_RUN_AS_NODE=1 exec "$executable" --expose-internals "$resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js" "$@"
+ELECTRON_RUN_AS_NODE=1 exec "$executable" --expose-internals "$resources/$archive/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js" "$@"

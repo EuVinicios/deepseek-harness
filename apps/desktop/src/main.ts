@@ -59,7 +59,9 @@ import { DesktopUpdateSchedule, resolveDesktopUpdateScheduleConfig } from './upd
 import { desktopUpdateErrorSummary, presentDesktopUpdate } from './update-presentation.ts'
 import { desktopErrorState } from './startup-error.ts'
 import { resetCredentialsDocument } from '@deepseek-ai/dsh-credentials-local/document-recovery'
-import { readDesktopLoginShellEnvironment, resolveDesktopLoginShellConfig } from './login-shell-environment.ts'
+import { readCachedDesktopLoginShellEnvironment, resolveDesktopLoginShellConfig } from './login-shell-environment.ts'
+import { resolveNodeCompileCache } from './node-environment.ts'
+import { PluginComboCache } from './plugin-combo-cache.ts'
 import { DesktopMandatoryUpdatePolicy, resolveDesktopPolicyConfig, type DesktopPolicyState } from './mandatory-update-policy.ts'
 import { desktopClientMetadata, desktopClientVersion } from './client-metadata.ts'
 import { DesktopMandatoryUpdateWindow } from './mandatory-update-window.ts'
@@ -235,13 +237,24 @@ interface RuntimeResources {
 
 function runtimeResources(): RuntimeResources {
   const development = !app.isPackaged
-  const node = process.execPath
+  // Electron's Linux binaries link the globally-installed glib and leak its symbols into
+  // every process (electron#46323), which crashes native workers such as sharp's inside
+  // Node-mode children. Linux runs the bundled primary-runtime Node instead, which is the
+  // same Node version and shares every internal module the Host requires.
+  const node = process.platform === 'linux'
+    ? join(development ? developmentPrimaryRuntime() : join(process.resourcesPath, 'runtime', 'primary-runtime'),
+      'dependencies', 'node', 'bin', 'node')
+    : process.execPath
   const nodeBin = development ? join(app.getAppPath(), 'scripts', 'node-bin') : join(process.resourcesPath, 'runtime', 'bin')
   const pnpm = (development ? process.env.DSH_DESKTOP_PNPM_ENTRY : undefined)
     ?? (development ? join(app.getAppPath(), 'node_modules', 'pnpm', 'bin', 'pnpm.mjs')
       : join(process.resourcesPath, 'runtime', 'primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.mjs'))
   const dsh = (development ? process.env.DSH_DESKTOP_DSH_DIR : undefined)
-    ?? (development ? join(app.getAppPath(), '.desktop-build', 'development', 'project') : join(app.getAppPath(), 'dsh'))
+    ?? (development ? join(app.getAppPath(), '.desktop-build', 'development', 'project')
+      // The Host's plain Node reads no ASAR archive, so the dsh tree unpacks beside it on Linux;
+      // other targets run the Host as Electron-as-Node, which reads it straight from the archive.
+      : process.platform === 'linux' ? join(process.resourcesPath, 'app.asar.unpacked', 'dsh')
+        : join(app.getAppPath(), 'dsh'))
   const nativeRoot = development ? app.getAppPath() : join(process.resourcesPath, 'app.asar.unpacked')
   const frameReceiverPath = join(nativeRoot, 'lib', 'native', `${process.platform}-${process.arch}`, 'frame-forwarding.node')
   return { node, nodeBin, pnpm, dsh, frameReceiverPath }
@@ -421,6 +434,9 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
 }
 
 async function main(): Promise<void> {
+  // Plugin subprocesses inherit this; the launcher normally exports it before this process starts,
+  // and this default covers launches that bypass the launcher.
+  process.env.NODE_COMPILE_CACHE ??= resolveNodeCompileCache(process.env)
   const manifest: unknown = JSON.parse(await readFile(join(app.getAppPath(), 'package.json'), 'utf8'))
   const defaultChannel = typeof manifest === 'object' && manifest !== null
     && 'dshDesktopUpdateChannel' in manifest && manifest.dshDesktopUpdateChannel === 'develop' ? 'develop' : 'stable'
@@ -431,6 +447,7 @@ async function main(): Promise<void> {
   const resources = runtimeResources()
   const paths = resolveDesktopPaths()
   const development = !app.isPackaged
+  const comboCache = new PluginComboCache(join(app.getPath('userData'), 'plugin-combo-cache'))
   const primaryRuntime = development
     ? developmentPrimaryRuntime()
     : join(process.resourcesPath, 'runtime', 'primary-runtime')
@@ -440,9 +457,8 @@ async function main(): Promise<void> {
   const loginShellRead = new AbortController()
   // The probe runs in its own process group, which outlives Desktop unless the read is aborted.
   app.on('will-quit', () => { loginShellRead.abort() })
-  const loginShell = readDesktopLoginShellEnvironment(process.env, resolveDesktopLoginShellConfig(process.env), {
-    signal: loginShellRead.signal,
-  }).then((result) => {
+  const loginShell = readCachedDesktopLoginShellEnvironment(process.env, resolveDesktopLoginShellConfig(process.env),
+    join(app.getPath('userData'), 'login-shell-cache.json'), { signal: loginShellRead.signal }).then((result) => {
     for (const failure of result.failures) console.warn(`desktop login shell: ${failure.shell} failed (${failure.reason})`)
     return result.environment
   })
@@ -450,6 +466,8 @@ async function main(): Promise<void> {
   const prepareHostEnvironment = async (): Promise<void> => { hostEnvironment = await loginShell }
   let quitting = false
   let startup: Promise<void> | undefined
+  /** Host URL and boot injections, resolved as soon as `backend.start` finishes; the boot IPC waits on this. */
+  let hostBoot: Promise<void> | undefined
   let workspaceRecovery: Promise<void> | undefined
   let mainWindow: BrowserWindow | undefined
   let welcomeWindow: BrowserWindow | undefined
@@ -721,6 +739,7 @@ async function main(): Promise<void> {
         // Only confirmed process exit permits replacement before another installation confirmation.
         const hostReady = backend.start(prepareHostEnvironment)
         startup = hostReady
+        hostBoot = hostReady
         const recovery = hostReady.then(async () => {
           if (quitting) return
           // A replacement Host can have a new port, cookie, or boot injections even at the same URL.
@@ -731,6 +750,7 @@ async function main(): Promise<void> {
         workspaceRecovery = recovery
         void recovery.catch((error: unknown) => { reportFatal(error, 'main') }).finally(() => {
           if (startup === hostReady) startup = undefined
+          if (hostBoot === hostReady) hostBoot = undefined
           if (workspaceRecovery === recovery) workspaceRecovery = undefined
         })
       }
@@ -751,10 +771,15 @@ async function main(): Promise<void> {
 
   const reconcileBackend = (): Promise<void> => {
     startup ??= (async () => {
-      await navigateMain(applicationUrl)
-      await backend.start(async () => {
+      // The page loads while the Host starts; the boot IPC response resumes it once the
+      // Host URL and injections exist, before the initial window reveal finishes startup.
+      const booted = backend.start(async () => {
         await Promise.all([manager.applyRelease(), prepareHostEnvironment()])
+      }).then(() => {
+        if (backend.host === undefined || hostUrl === undefined) throw new Error('Desktop Host is unavailable')
       })
+      hostBoot = booted
+      await Promise.all([navigateMain(applicationUrl), booted])
       if (backend.host !== undefined) await openInitialWindow()
       if (backend.host !== undefined) updateJournal?.action('workspace-ready')
       // The existing Web document resumes through the boot IPC response.
@@ -762,7 +787,7 @@ async function main(): Promise<void> {
       updateJournal?.action('workspace-failed')
       reportFatal(error, 'main')
       throw error
-    }).finally(() => { startup = undefined })
+    }).finally(() => { startup = undefined; hostBoot = undefined })
     return startup
   }
 
@@ -889,7 +914,7 @@ async function main(): Promise<void> {
       if (backend.host === undefined || hostUrl === undefined || hostCookie === undefined) {
         return Promise.resolve(new Response(null, { status: 503 }))
       }
-      return forwardWebRequest(request, hostUrl, hostCookie)
+      return forwardWebRequest(request, hostUrl, hostCookie, comboCache)
     }
     return Promise.resolve(new Response(null, { status: 404 }))
   })
@@ -903,7 +928,7 @@ async function main(): Promise<void> {
 
   ipcMain.handle(DESKTOP_IPC.boot, async (event) => {
     assertDesktopSender(event, ['app'])
-    await startup
+    await hostBoot
     if (backend.host === undefined || hostUrl === undefined) throw new Error('Desktop Host is unavailable')
     return { injections, streamBaseUrl: new URL(hostUrl).origin }
   })
@@ -1275,9 +1300,18 @@ async function main(): Promise<void> {
     if (!quitting) void mandatoryPolicy?.check('foreground-or-resume').catch((error: unknown) => { console.error(error) })
     if (!quitting) void updateSchedule.check().catch((error: unknown) => { console.error(error) })
   }
+  // The first check waits out Host startup, so spawning the updater and its network work
+  // never contends with the boot for CPU; later checks keep their focus and resume paths.
+  const STARTUP_CHECK_DELAY_MS = 10_000
+  let startupCheck: ReturnType<typeof setTimeout> | undefined
+  const scheduleStartupCheck = (): void => {
+    if (quitting || startupCheck !== undefined) return
+    startupCheck = setTimeout(() => { startupCheck = undefined; automaticCheck() }, STARTUP_CHECK_DELAY_MS)
+  }
   powerMonitor.on('resume', automaticCheck)
   app.on('will-quit', () => {
     updateSchedule.dispose()
+    clearTimeout(startupCheck)
     powerMonitor.off('resume', automaticCheck)
     updates.dispose()
   })
@@ -1836,8 +1870,9 @@ async function main(): Promise<void> {
       if (app.isPackaged && state.error === 'authentication-required' && !isQuitting()) queuePolicyAuthentication()
     }).catch((error: unknown) => { console.error(error) })
   }
-  automaticCheck()
   await reconcileBackend().catch(() => undefined)
+  // The workspace is up; the first update check can now run without contending with the boot.
+  scheduleStartupCheck()
   // Window lifecycle callbacks run while backend startup is pending.
   if (isQuitting()) return
   const window = currentMainWindow()

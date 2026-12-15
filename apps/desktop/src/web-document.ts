@@ -1,6 +1,7 @@
 /** Local Web document and authenticated HTTP forwarding for the application window. */
 import { readFile } from 'node:fs/promises'
 import { extname, resolve, sep } from 'node:path'
+import type { PluginComboCache } from './plugin-combo-cache.ts'
 
 const MIME: Readonly<Record<string, string>> = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -30,8 +31,14 @@ export async function serveWebDocument(request: Request, root: string): Promise<
   }
   const content = pathname === '/' || pathname === '/index.html'
     ? body.toString().replace('<head>', '<head>' + BOOT) : new Uint8Array(body)
+  // `protocol.handle` bypasses Chromium's HTTP cache, so `/assets/` bundles would re-read from
+  // disk on every launch without an explicit immutable mark that the custom scheme can honor.
+  const cacheable = pathname.startsWith('/assets/')
   return new Response(request.method === 'HEAD' ? null : content, {
-    headers: { 'content-type': MIME[extname(target)] ?? 'application/octet-stream' },
+    headers: {
+      'content-type': MIME[extname(target)] ?? 'application/octet-stream',
+      ...(cacheable ? { 'cache-control': 'public, max-age=31536000, immutable' } : {}),
+    },
   })
 }
 
@@ -72,18 +79,25 @@ const PLUGIN_BUNDLE_PATH = /^\/plugins\//u
 
 /**
  * Forward local application requests to its authenticated Host, preserving streaming and cancellation.
- * Plugin bundle responses lose their `cache-control` for `no-store`: the Host marks them immutable
- * under a revision that changes every launch, so Chromium's disk cache would only accumulate bundles
- * no later launch can reuse.
+ * Immutable plugin-combo responses (whose URL revision already keys their content) are served from the
+ * supplied cache when present, removing the HTTP round trip and Host materialization from every launch
+ * after the first; every other route keeps its end-to-end streaming.
  * @param request - Request from the application origin.
  * @param host - Owned Host URL.
  * @param cookie - Desktop-private credential carried in the Cookie header for the owned Host.
+ * @param combos - Cache for immutable plugin-combo responses; omit to forward without caching.
  * @returns Host response without connection-level headers.
  */
-export async function forwardWebRequest(request: Request, host: string, cookie: string): Promise<Response> {
+export async function forwardWebRequest(
+  request: Request, host: string, cookie: string, combos?: PluginComboCache,
+): Promise<Response> {
   const source = new URL(request.url)
   const origin = request.headers.get('origin')
   if (origin !== null && origin !== 'dsh-app://app') return new Response(null, { status: 403 })
+  const cached = combos !== undefined && request.method === 'GET' ? await combos.read(source.href) : undefined
+  if (cached !== undefined) {
+    return new Response(request.method === 'HEAD' ? null : cached.body, { status: cached.status, headers: cached.headers })
+  }
   const target = new URL(host)
   target.pathname = source.pathname
   target.search = source.search
@@ -94,6 +108,16 @@ export async function forwardWebRequest(request: Request, host: string, cookie: 
   const response = await fetch(target, init)
   const outgoing = new Headers(response.headers)
   for (const name of WITHHELD_RESPONSE_HEADERS) outgoing.delete(name)
-  if (PLUGIN_BUNDLE_PATH.test(source.pathname)) outgoing.set('cache-control', 'no-store')
-  return new Response(response.body, { status: response.status, headers: outgoing })
+  if (combos === undefined || request.method !== 'GET' || response.status !== 200
+    || !PLUGIN_BUNDLE_PATH.test(source.pathname)
+    || !(outgoing.get('cache-control') ?? '').includes('immutable')) {
+    return new Response(response.body, { status: response.status, headers: outgoing })
+  }
+  const body = await response.arrayBuffer()
+  await combos.write(source.href, {
+    status: response.status,
+    headers: [...outgoing.entries()],
+    body: new Uint8Array(body),
+  })
+  return new Response(body, { status: response.status, headers: outgoing })
 }

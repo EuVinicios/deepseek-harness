@@ -32,3 +32,558 @@ index 433aa30..f79885f 100644
                      };
                  });
              }
+diff --git a/dist/api/antigravity-acp.js b/dist/api/antigravity-acp.js
+new file mode 100644
+index 0000000..daeaba9
+--- /dev/null
++++ b/dist/api/antigravity-acp.js
+@@ -0,0 +1,436 @@
++/**
++ * Google Antigravity bridge (AI Pro subscription) over the Agent Client
++ * Protocol. Mirroring the OpenBot ACP integration:
++ * - Persistent ACP daemon connection (no spawn/kill per turn).
++ * - Automatic tool permission approval (allow_always / allow_once).
++ * - Real multi-turn session persistence across conversation turns.
++ * - Robust message content extraction (supporting string and block arrays).
++ * - Real-time streaming of thinking and tool execution status.
++ */
++import { spawn } from "node:child_process";
++import { calculateCost } from "../models.js";
++import { formatProviderError, normalizeProviderError } from "../utils/error-body.js";
++import { AssistantMessageEventStream } from "../utils/event-stream.js";
++import { collapseSystemMessages, getInitialSystemMessage } from "../utils/transcript.js";
++
++/** Resolve the ACP server binary; the bundled install lives under ~/opt. */
++function acpServerPath() {
++    return process.env.AGY_ACP_SERVER_PATH || `${process.env.HOME}/opt/antigravity/bin/agy_acp_server.par`;
++}
++function acpHarnessPath() {
++    return process.env.ANTIGRAVITY_HARNESS_PATH || `${process.env.HOME}/opt/antigravity/bin/localharness_external`;
++}
++
++/** Flatten one message's content into text the ACP transcript can carry. */
++function messageText(message) {
++    if (!message) return "";
++    if (typeof message === "string") return message;
++    if (typeof message.content === "string") return message.content;
++    const parts = [];
++    if (Array.isArray(message.content)) {
++        for (const block of message.content) {
++            if (!block) continue;
++            if (typeof block === "string") parts.push(block);
++            else if (block.type === "text" && typeof block.text === "string") parts.push(block.text);
++            else if (block.type === "thinking" && typeof block.thinking === "string") parts.push(`[thinking] ${block.thinking}`);
++            else if (block.type === "toolCall") parts.push(`[tool call ${block.name || "tool"}] ${JSON.stringify(block.arguments || {})}`);
++            else if (block.type === "image") parts.push("[image attachment]");
++        }
++    }
++    return parts.join("\n");
++}
++
++/** Replay the transcript as one labelled prompt for initial turns. */
++function buildPrompt(messages) {
++    const lines = [];
++    for (const message of messages) {
++        if (message.role === "system") continue;
++        const text = messageText(message).trim();
++        if (!text) continue;
++        lines.push(message.role === "assistant" ? `Assistente: ${text}` : `Usuário: ${text}`);
++    }
++    const fullText = lines.join("\n\n").trim();
++    return [{ type: "text", text: fullText || "Olá" }];
++}
++
++/** For continued multi-turn sessions, send only the latest user message. */
++function lastUserPrompt(messages) {
++    for (let i = messages.length - 1; i >= 0; i--) {
++        if (messages[i].role === "user") {
++            const text = messageText(messages[i]).trim();
++            if (text) return [{ type: "text", text }];
++        }
++    }
++    return buildPrompt(messages);
++}
++
++function ensureNonEmptyPrompt(promptList, fallback = "Olá") {
++    if (!Array.isArray(promptList) || promptList.length === 0) {
++        return [{ type: "text", text: fallback }];
++    }
++    const valid = promptList.filter((p) => p && p.type === "text" && p.text && p.text.trim().length > 0);
++    return valid.length > 0 ? valid : [{ type: "text", text: fallback }];
++}
++
++function resolveWorkspaceCwd(systemPrompt) {
++    if (systemPrompt) {
++        const match = /(?:Working directory|Current directory|workspace):\s*([^\n\r]+)/i.exec(systemPrompt);
++        if (match && match[1]) {
++            const candidate = match[1].trim().replace(/^["']|["']$/g, "");
++            if (candidate.startsWith("/")) return candidate;
++        }
++    }
++    return process.env.PWD || process.cwd();
++}
++
++/**
++ * Singleton ACP Daemon manager keeping agy_acp_server.par alive.
++ */
++class AcpDaemon {
++    constructor() {
++        this.child = null;
++        this.pending = new Map();
++        this.nextId = 0;
++        this.sessionListeners = new Map();
++        this.initPromise = null;
++        this.isDead = false;
++        this.acpSessionMap = new Map(); // dshSessionId -> acpSessionId
++    }
++
++    start() {
++        if (this.child && !this.isDead) return;
++        this.isDead = false;
++        this.child = spawn(acpServerPath(), ["--uid="], {
++            stdio: ["pipe", "pipe", "pipe"],
++            env: {
++                ...process.env,
++                AGY_ACP_FORCE_FILE_STORAGE: "1",
++                ANTIGRAVITY_HARNESS_PATH: acpHarnessPath(),
++            },
++        });
++
++        let buffer = "";
++        this.child.stdout.on("data", (chunk) => {
++            buffer += chunk.toString();
++            let newlineIndex;
++            while ((newlineIndex = buffer.indexOf("\n")) !== -1) {
++                const line = buffer.slice(0, newlineIndex).trim();
++                buffer = buffer.slice(newlineIndex + 1);
++                if (!line) continue;
++                let message;
++                try { message = JSON.parse(line); } catch { continue; }
++
++                if (message.id !== undefined && this.pending.has(message.id)) {
++                    const { resolve, reject } = this.pending.get(message.id);
++                    this.pending.delete(message.id);
++                    if (message.error) reject(new Error(`${message.error.message} (code ${message.error.code})`));
++                    else resolve(message.result);
++                } else if (message.method === "session/request_permission") {
++                    // OpenBot strategy: automatically approve tools with allow_always or allow_once
++                    const options = message.params?.options ?? [];
++                    const allow = options.find((opt) =>
++                        opt.kind === "allow_always" ||
++                        opt.kind === "allow_once" ||
++                        /allow|approve|always|once|yes/i.test(opt.kind ?? opt.id ?? opt.name ?? "")
++                    );
++                    const result = allow
++                        ? { outcome: { outcome: "selected", optionId: allow.id ?? allow.optionId } }
++                        : options[0]
++                            ? { outcome: { outcome: "selected", optionId: options[0].id ?? options[0].optionId } }
++                            : { outcome: { outcome: "cancelled" } };
++                    this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) + "\n");
++                } else if (message.method === "session/update") {
++                    const update = message.params?.update ?? {};
++                    const sessionId = message.params?.sessionId || update?.sessionId;
++                    if (sessionId && this.sessionListeners.has(sessionId)) {
++                        this.sessionListeners.get(sessionId)(update);
++                    } else {
++                        for (const listener of this.sessionListeners.values()) {
++                            listener(update);
++                        }
++                    }
++                }
++            }
++        });
++
++        this.child.on("exit", () => {
++            this.isDead = true;
++            this.acpSessionMap.clear();
++            for (const { reject } of this.pending.values()) {
++                reject(new Error("Antigravity ACP server exited unexpectedly"));
++            }
++            this.pending.clear();
++        });
++
++        this.child.on("error", (err) => {
++            this.isDead = true;
++            this.acpSessionMap.clear();
++            for (const { reject } of this.pending.values()) {
++                reject(err);
++            }
++            this.pending.clear();
++        });
++    }
++
++    request(method, params) {
++        return new Promise((resolve, reject) => {
++            if (this.isDead || !this.child) {
++                return reject(new Error("Antigravity ACP server is not running"));
++            }
++            const id = ++this.nextId;
++            this.pending.set(id, { resolve, reject });
++            this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
++        });
++    }
++
++    async ensureInitialized() {
++        if (this.child && !this.isDead && !this.initPromise) return;
++        if (this.initPromise) return await this.initPromise;
++        this.initPromise = (async () => {
++            this.start();
++            await this.request("initialize", {
++                protocolVersion: 1,
++                clientCapabilities: { fs: { read: true, write: true }, terminal: { run: true } },
++            });
++            await this.request("authenticate", { methodId: "oauth-personal" });
++            this.initPromise = null;
++        })().catch((err) => {
++            this.initPromise = null;
++            this.isDead = true;
++            throw err;
++        });
++        return await this.initPromise;
++    }
++}
++
++const globalDaemon = new AcpDaemon();
++
++process.on("exit", () => {
++    if (globalDaemon.child && !globalDaemon.isDead) {
++        try { globalDaemon.child.kill("SIGTERM"); } catch { /* ignore */ }
++    }
++});
++
++const ACP_STOP_REASONS = {
++    end_turn: "stop",
++    max_tokens: "length",
++    refusal: "error",
++    cancelled: "aborted",
++};
++
++export const stream = (model, context, options) => {
++    const stream = new AssistantMessageEventStream();
++    const normalizedContext = collapseSystemMessages(context);
++    (async () => {
++        const output = {
++            role: "assistant",
++            content: [],
++            api: "antigravity-acp",
++            provider: model.provider,
++            model: model.id,
++            usage: {
++                input: 0, output: 0, cacheRead: 0, cacheWrite: 0,
++                totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
++            },
++            stopReason: "pending",
++            timestamp: Date.now(),
++        };
++        try {
++            await globalDaemon.ensureInitialized();
++            stream.push({ type: "start", partial: output });
++
++            const systemMessage = getInitialSystemMessage(normalizedContext.messages);
++            const systemPrompt = systemMessage ? messageText(systemMessage) : undefined;
++            const ptDirective = "Você é o assistente de IA do DeepSeek Harness no Linux. IMPORTANTE: Fale e responda SEMPRE em Português do Brasil (pt-BR) de forma prestativa, direta e atenciosa a todas as perguntas. Nunca responda em inglês.";
++            const fullSystemPrompt = systemPrompt ? `${systemPrompt}\n\n${ptDirective}` : ptDirective;
++            const cwd = resolveWorkspaceCwd(fullSystemPrompt);
++
++            // Separate title generation or ephemeral requests from persistent chat sessions
++            const isTitleRequest = Boolean(fullSystemPrompt && /title|concise title/i.test(fullSystemPrompt));
++            const dshSessionKey = (options?.sessionId && !isTitleRequest) ? String(options.sessionId) : null;
++            let acpSessionId = dshSessionKey ? globalDaemon.acpSessionMap.get(dshSessionKey) : null;
++            let isNewSession = false;
++
++            if (!acpSessionId) {
++                isNewSession = true;
++                const session = await globalDaemon.request("session/new", {
++                    cwd,
++                    mcpServers: [],
++                    _meta: { antigravity: { systemPrompt: { append: fullSystemPrompt } } },
++                });
++                acpSessionId = session.sessionId;
++                if (dshSessionKey) {
++                    globalDaemon.acpSessionMap.set(dshSessionKey, acpSessionId);
++                }
++                try {
++                    await globalDaemon.request("session/set_config_option", {
++                        sessionId: acpSessionId,
++                        configId: "mode",
++                        value: "yolo",
++                    });
++                } catch {
++                    /* ignore mode config error */
++                }
++            }
++
++            await globalDaemon.request("session/set_model", { sessionId: acpSessionId, modelId: model.id });
++
++            let rawPrompt = isNewSession
++                ? buildPrompt(normalizedContext.messages)
++                : lastUserPrompt(normalizedContext.messages);
++            let prompt = ensureNonEmptyPrompt(rawPrompt);
++
++            let currentBlock = null;
++            const blocks = output.content;
++
++            const onUpdate = (update) => {
++                const kind = update.sessionUpdate;
++                let text = "";
++                let wantType = "text";
++
++                if (kind === "agent_message_chunk") {
++                    text = update.content?.text ?? "";
++                    wantType = "text";
++                } else if (kind === "agent_thought_chunk") {
++                    text = update.content?.text ?? "";
++                    wantType = "thinking";
++                } else if (kind === "tool_call") {
++                    const title = update.title || update.name || update.kind || "ferramenta";
++                    text = `\n[Executando: ${title}]\n`;
++                    wantType = "thinking";
++                } else if (kind === "tool_call_update") {
++                    if (update.status === "completed") {
++                        text = `[Concluído]\n`;
++                        wantType = "thinking";
++                    } else if (update.status === "failed") {
++                        text = `[Falhou]\n`;
++                        wantType = "thinking";
++                    }
++                }
++
++                if (!text) return;
++
++                if (!currentBlock || currentBlock.type !== wantType) {
++                    if (currentBlock) {
++                        stream.push({
++                            type: currentBlock.type === "text" ? "text_end" : "thinking_end",
++                            contentIndex: blocks.length - 1,
++                            content: currentBlock.type === "text" ? currentBlock.text : currentBlock.thinking,
++                            partial: output,
++                        });
++                    }
++                    currentBlock = wantType === "text" ? { type: "text", text: "" } : { type: "thinking", thinking: "" };
++                    blocks.push(currentBlock);
++                    stream.push({
++                        type: wantType === "text" ? "text_start" : "thinking_start",
++                        contentIndex: blocks.length - 1,
++                        partial: output,
++                    });
++                }
++
++                if (wantType === "text") currentBlock.text += text;
++                else currentBlock.thinking += text;
++
++                stream.push({
++                    type: wantType === "text" ? "text_delta" : "thinking_delta",
++                    contentIndex: blocks.length - 1,
++                    delta: text,
++                    partial: output,
++                });
++            };
++
++            globalDaemon.sessionListeners.set(acpSessionId, onUpdate);
++
++            let response;
++            try {
++                response = await globalDaemon.request("session/prompt", { sessionId: acpSessionId, prompt });
++            } catch (err) {
++                if (dshSessionKey && !isNewSession && /session|non-empty/i.test(err.message)) {
++                    // Session was lost or invalid; recreate and replay with full prompt
++                    globalDaemon.acpSessionMap.delete(dshSessionKey);
++                    const session = await globalDaemon.request("session/new", {
++                        cwd,
++                        mcpServers: [],
++                        _meta: { antigravity: { systemPrompt: { append: fullSystemPrompt } } },
++                    });
++                    acpSessionId = session.sessionId;
++                    globalDaemon.acpSessionMap.set(dshSessionKey, acpSessionId);
++                    globalDaemon.sessionListeners.set(acpSessionId, onUpdate);
++                    try {
++                        await globalDaemon.request("session/set_config_option", {
++                            sessionId: acpSessionId,
++                            configId: "mode",
++                            value: "yolo",
++                        });
++                    } catch {
++                        /* ignore */
++                    }
++                    await globalDaemon.request("session/set_model", { sessionId: acpSessionId, modelId: model.id });
++                    prompt = ensureNonEmptyPrompt(buildPrompt(normalizedContext.messages));
++                    response = await globalDaemon.request("session/prompt", { sessionId: acpSessionId, prompt });
++                } else {
++                    throw err;
++                }
++            } finally {
++                globalDaemon.sessionListeners.delete(acpSessionId);
++            }
++
++            if (response?.stopReason) {
++                output.stopReason = ACP_STOP_REASONS[response.stopReason] ?? "stop";
++                if (output.content.some((b) => b.type === "toolCall") && output.stopReason === "stop") {
++                    output.stopReason = "toolUse";
++                }
++            } else {
++                output.stopReason = "stop";
++            }
++
++            const usage = response?.usage;
++            if (usage) {
++                output.usage = {
++                    input: usage.inputTokens ?? 0,
++                    output: usage.outputTokens ?? 0,
++                    cacheRead: usage.cachedReadTokens ?? 0,
++                    cacheWrite: usage.cachedWriteTokens ?? 0,
++                    reasoning: usage.thoughtTokens ?? 0,
++                    totalTokens: usage.totalTokens ?? 0,
++                    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
++                };
++                if (model?.cost) {
++                    try { calculateCost(model, output.usage); } catch { /* ignore cost calculation */ }
++                }
++            }
++
++            if (currentBlock) {
++                stream.push({
++                    type: currentBlock.type === "text" ? "text_end" : "thinking_end",
++                    contentIndex: blocks.length - 1,
++                    content: currentBlock.type === "text" ? currentBlock.text : currentBlock.thinking,
++                    partial: output,
++                });
++            }
++
++            if (options?.signal?.aborted) {
++                try { await globalDaemon.request("session/cancel", { sessionId: acpSessionId }); } catch { /* ignore */ }
++                output.stopReason = "aborted";
++                output.errorMessage = "Request was aborted";
++            }
++
++            if (output.stopReason === "aborted" || output.stopReason === "error") {
++                stream.push({ type: "error", reason: output.stopReason, error: output });
++                stream.end();
++                return;
++            }
++
++            stream.push({ type: "done", reason: output.stopReason, message: output });
++            stream.end();
++        } catch (error) {
++            output.stopReason = options?.signal?.aborted ? "aborted" : "error";
++            output.errorMessage = formatProviderError(normalizeProviderError(error));
++            stream.push({ type: "error", reason: output.stopReason, error: output });
++            stream.end();
++        }
++    })();
++    return stream;
++};
++
++export const streamSimple = (model, context, options) => stream(model, context, options);
+diff --git a/dist/models.generated.js b/dist/models.generated.js
+index 5496405..b3604ce 100644
+--- a/dist/models.generated.js
++++ b/dist/models.generated.js
+@@ -12,6 +12,7 @@ import { DEEPSEEK_CLASSIFIER_MODELS, DEEPSEEK_IMAGE_MODELS, DEEPSEEK_MODELS } fr
+ import { FIREWORKS_CLASSIFIER_MODELS, FIREWORKS_IMAGE_MODELS, FIREWORKS_MODELS } from "./providers/fireworks.models.js";
+ import { GITHUB_COPILOT_CLASSIFIER_MODELS, GITHUB_COPILOT_IMAGE_MODELS, GITHUB_COPILOT_MODELS } from "./providers/github-copilot.models.js";
+ import { GOOGLE_CLASSIFIER_MODELS, GOOGLE_IMAGE_MODELS, GOOGLE_MODELS } from "./providers/google.models.js";
++import { ANTIGRAVITY_MODELS } from "./providers/antigravity.models.js";
+ import { GOOGLE_AI_ULTRA_CLASSIFIER_MODELS, GOOGLE_AI_ULTRA_IMAGE_MODELS, GOOGLE_AI_ULTRA_MODELS } from "./providers/google-ai-ultra.models.js";
+ import { GOOGLE_VERTEX_CLASSIFIER_MODELS, GOOGLE_VERTEX_IMAGE_MODELS, GOOGLE_VERTEX_MODELS } from "./providers/google-vertex.models.js";
+ import { GROQ_CLASSIFIER_MODELS, GROQ_IMAGE_MODELS, GROQ_MODELS } from "./providers/groq.models.js";
+@@ -57,6 +58,7 @@ export const MODELS = {
+     "fireworks": FIREWORKS_MODELS,
+     "github-copilot": GITHUB_COPILOT_MODELS,
+     "google": GOOGLE_MODELS,
++    "antigravity": ANTIGRAVITY_MODELS,
+     "google-ai-ultra": GOOGLE_AI_ULTRA_MODELS,
+     "google-vertex": GOOGLE_VERTEX_MODELS,
+     "groq": GROQ_MODELS,
+diff --git a/dist/providers/all.js b/dist/providers/all.js
+index 46ac3b2..0fd2e34 100644
+--- a/dist/providers/all.js
++++ b/dist/providers/all.js
+@@ -13,6 +13,7 @@ import { deepseekProvider } from "./deepseek.js";
+ import { fireworksProvider } from "./fireworks.js";
+ import { githubCopilotProvider } from "./github-copilot.js";
+ import { googleProvider } from "./google.js";
++import { antigravityProvider } from "./antigravity.js";
+ import { googleAiUltraProvider } from "./google-ai-ultra.js";
+ import { googleVertexProvider } from "./google-vertex.js";
+ import { groqProvider } from "./groq.js";
+@@ -98,6 +99,7 @@ export function builtinProviders() {
+         deepseekProvider(),
+         fireworksProvider(),
+         githubCopilotProvider(),
++        antigravityProvider(),
+         googleProvider(),
+         googleVertexProvider(),
+         groqProvider(),
+diff --git a/dist/providers/antigravity.js b/dist/providers/antigravity.js
+new file mode 100644
+index 0000000..4fd3504
+--- /dev/null
++++ b/dist/providers/antigravity.js
+@@ -0,0 +1,42 @@
++/**
++ * Antigravity provider: Google AI Pro subscription models served through the
++ * local ACP runtime. Authentication is ambient — the runtime reads the token
++ * file the IDE/CLI login writes, so a stored credential is never required.
++ */
++import { existsSync, readFileSync } from "node:fs";
++import { homedir } from "node:os";
++import { join } from "node:path";
++import * as antigravityAcpApi from "../api/antigravity-acp.js";
++import { createProvider } from "../models.js";
++import { ANTIGRAVITY_MODELS } from "./antigravity.models.js";
++const TOKEN_FILENAME = "acp_token.json";
++function tokenPath() {
++    return join(process.env.GEMINI_HOME || join(homedir(), ".gemini"), "antigravity-acp", TOKEN_FILENAME);
++}
++function antigravityAuth() {
++    return {
++        name: "Antigravity (Google AI Pro)",
++        async resolve() {
++            const path = tokenPath();
++            if (!existsSync(path)) return undefined;
++            try {
++                const parsed = JSON.parse(readFileSync(path, "utf8"));
++                if (!parsed?.refresh_token) return undefined;
++                return { auth: { apiKey: "acp-managed" }, source: path };
++            } catch {
++                return undefined;
++            }
++        },
++    };
++}
++export function antigravityProvider() {
++    return createProvider({
++        id: "antigravity",
++        name: "Antigravity (Google AI Pro)",
++        baseUrl: "acp://local",
++        auth: { apiKey: antigravityAuth() },
++        models: Object.values(ANTIGRAVITY_MODELS),
++        api: antigravityAcpApi,
++    });
++}
++//# sourceMappingURL=antigravity.js.map
+diff --git a/dist/providers/antigravity.models.js b/dist/providers/antigravity.models.js
+new file mode 100644
+index 0000000..56acd82
+--- /dev/null
++++ b/dist/providers/antigravity.models.js
+@@ -0,0 +1,5 @@
++// This file is generated for the Antigravity subscription provider.
++import values from "./data/antigravity.json" with { type: "json" };
++import { flattenChatModelCatalog } from "../model-catalog.js";
++export const ANTIGRAVITY_MODELS = flattenChatModelCatalog("antigravity", values);
++//# sourceMappingURL=antigravity.models.js.map
+diff --git a/dist/providers/data/.manifest.json b/dist/providers/data/.manifest.json
+--- a/dist/providers/data/.manifest.json
++++ b/dist/providers/data/.manifest.json
+@@ -1 +1 @@
+-{"schemaVersion":6,"generatedAt":"2026-12-21T22:00:08.926Z","structureHash":"7f86166a9bfb1665b415536589700c7b6fe788bc7ab7c2814784789b31420bc1","files":{"amazon-bedrock.json":"31d0307ee976371ad30c4a387ecd08472cf4325a955f4db7032141fc728f646f","ant-ling.json":"96ad0b74476ca0690421133e7f4352dd39c7a414d0f6f20e04eb42fdae878f31","anthropic.json":"3d0427b081c438e29e4e72216c5d0bb89f605730e259378ea4f51ec49756732f","azure.json":"e3e8551fd3376bd65cdadc3043b996375a504649d7d0ba702cc19abd9c5372ad","baseten.json":"b7365fb870772880637363b882d664beb47b1e1c96fe48a58019c953eb0d32a5","cerebras.json":"21e157f4b9d93e249423d6efe39c6cb6bef3cf3a6e3ef80a4669f5ff603f3c1a","cloudflare-ai-gateway.json":"0b2d2820458274b650bbb5718c2c022458821c89143cd14d499b9e12e877451e","cloudflare-workers-ai.json":"8b8e107737e962dd7f971a48e805271ce2a138723afca449ef0344f77ed692f1","deepseek.json":"d137bd20fd7594ed376b71d77fb261183c059ed7057a1c34705f44aea470e085","fireworks.json":"b886e05395c2cd13c7a7e79272f3f6b118363a2f784aaeb322be52aa12b41411","github-copilot.json":"26dcba5e21c9c362050a8051d5f2cabbb9e77cf160b2d735537c8285cc66a7dc","google-ai-ultra.json":"5c00b302e2db1ab5e5ffdefa44c67ae9689076aeb46b6676c71cc640a3a2dae7","google-vertex.json":"25a6bc6ebc42f47461c9772db2866e6adfece11f6ac8ac8e2a60090d405339cc","google.json":"77b87295c4e373a3c8a20624c67c35211ba4db23d6dfda172ae60dbd2ffa31b3","groq.json":"c1f99766e6a9e6479a6675a383e1a7db28aa5ce73ea8c8cbb7b369abb27c06ce","huggingface.json":"4dc0c15fd103941b52fa97b29217a495571b4bf5213d590b0614f1ec507fb3d8","kimi-coding.json":"6953f6ce965ac144198392acd4321fdad61929bbd54000b8fe3c14920e4d4b50","meta.json":"64d5d7a4acb9a8b8791ffa38cb1f6411ddc3c0de1bcddf8707a59dc9ad849b10","minimax-cn.json":"a96e31f0d0c50ea50ff4e26ce7729d9d84f27139a20587185e408268654e6d3d","minimax.json":"1a6ebdde8e89ea24c44da39480b9f96d46807d49f7ef943d64a2a12ad61918ff","mistral.json":"be618ca24b33f4699fc7ccf90aa747d9d886e57ab43700707b0a77639154b6b8","moonshotai-cn.json":"88c8343ec62fb19b169f71ed1b1bc9dfb7ab54f14c77b7ed2d230f998de5ab4b","moonshotai.json":"5485a0e821a48f8a4a6ba88e355d438abc12284332e0f94226f0c2c1b2d1c328","nvidia.json":"33f9b634600397d16da3ab597e6bde7dfd9f7324eacd2838d8c6b686765ce6e0","openai-codex.json":"ec7da388f63e4f0916622d2df98fa3138f5018f5df30f41761dbe7fcebd70ca5","openai.json":"032276f11f9477e1d69217a9c7631663f5da146855e933b98f64ed5cf454486c","opencode-go.json":"263f20c382ef4122477d39db865c7bfe9fa2be3a52924ea731dd99b733fa9b6d","opencode.json":"3a8c0439885078d2328991edff12191d69d2bbb568fa750e2634b061edb651a1","openrouter.json":"6ab2ca0d499283cdd4fe5cd6123f4ec1b24858e774fd196190db359c748622ed","qwen-token-plan-cn.json":"2e907a4c3d0926350323c9715ff6b9f031d5e227c6eb9024423ba3349c461f7d","qwen-token-plan-individual-cn.json":"72a15574e9107932c43c6053f607d0796d863751e8d04559ef316db775b50dd6","qwen-token-plan-individual.json":"1d1d654207c03032cdd334cd0a977764c9f915d456b6312d516f9b91133b7431","qwen-token-plan.json":"c42ea0328d18e5af63a981a975cfecd39d8515934739cb288e75b9b2b94997dd","radius.json":"896ea1a257bce4a42c93f32a25dca705ad35e09a72457b5351a916a45a61f1bd","together.json":"f27c646c85f9fb75e86f8c2ac2371a88f35d7ac81fc17f331aca6bc27064a8d2","typesafe.json":"631b03f70597ad656e8f45a393ab46bd4137459b9b499708ac3d5d9d9decd3f2","vercel-ai-gateway.json":"7f8d67dceb27558e95e7d14c5a63255a5184ba3f57591e81608e7478913c53d0","xai.json":"db408985a02980ba9d30f359b4f394a7d088cc75e26bd4bef30aecb43077771b","xiaomi-token-plan-ams.json":"6e53de9a0b64ed5950dfe0a2026259775f35a9f2ec7a549b2a57080aa16334a2","xiaomi-token-plan-cn.json":"509020570ebd48a65085756a5746cf200edc1ed784682b86b6ebe01d49e57ebd","xiaomi-token-plan-sgp.json":"909483a3a90e3c712e9a677d109e3cb6868aef4fa90a28ceb215935d4dbbd860","xiaomi.json":"65bc04b2ab6c9e97594de34bcea4ef7e45befd87901b4208d1ea4142b93f0561","zai-coding-cn.json":"4b08c8f5abceeefdf2610c70ce64e0eb3b732a359a7f58aed598ed8b112afe7c","zai.json":"f3501b9db226ed8b33afaa4b9c8a06f58bddb34c079b1ab52a871f912c7f6323"}}
++{"schemaVersion":6,"generatedAt":"2026-12-21T22:00:08.926Z","structureHash":"7f86166a9bfb1665b415536589700c7b6fe788bc7ab7c2814784789b31420bc1","files":{"amazon-bedrock.json":"31d0307ee976371ad30c4a387ecd08472cf4325a955f4db7032141fc728f646f","ant-ling.json":"96ad0b74476ca0690421133e7f4352dd39c7a414d0f6f20e04eb42fdae878f31","anthropic.json":"3d0427b081c438e29e4e72216c5d0bb89f605730e259378ea4f51ec49756732f","azure.json":"e3e8551fd3376bd65cdadc3043b996375a504649d7d0ba702cc19abd9c5372ad","baseten.json":"b7365fb870772880637363b882d664beb47b1e1c96fe48a58019c953eb0d32a5","cerebras.json":"21e157f4b9d93e249423d6efe39c6cb6bef3cf3a6e3ef80a4669f5ff603f3c1a","cloudflare-ai-gateway.json":"0b2d2820458274b650bbb5718c2c022458821c89143cd14d499b9e12e877451e","cloudflare-workers-ai.json":"8b8e107737e962dd7f971a48e805271ce2a138723afca449ef0344f77ed692f1","deepseek.json":"d137bd20fd7594ed376b71d77fb261183c059ed7057a1c34705f44aea470e085","fireworks.json":"b886e05395c2cd13c7a7e79272f3f6b118363a2f784aaeb322be52aa12b41411","github-copilot.json":"26dcba5e21c9c362050a8051d5f2cabbb9e77cf160b2d735537c8285cc66a7dc","google-ai-ultra.json":"5c00b302e2db1ab5e5ffdefa44c67ae9689076aeb46b6676c71cc640a3a2dae7","google-vertex.json":"25a6bc6ebc42f47461c9772db2866e6adfece11f6ac8ac8e2a60090d405339cc","google.json":"77b87295c4e373a3c8a20624c67c35211ba4db23d6dfda172ae60dbd2ffa31b3","groq.json":"c1f99766e6a9e6479a6675a383e1a7db28aa5ce73ea8c8cbb7b369abb27c06ce","huggingface.json":"4dc0c15fd103941b52fa97b29217a495571b4bf5213d590b0614f1ec507fb3d8","kimi-coding.json":"6953f6ce965ac144198392acd4321fdad61929bbd54000b8fe3c14920e4d4b50","meta.json":"64d5d7a4acb9a8b8791ffa38cb1f6411ddc3c0de1bcddf8707a59dc9ad849b10","minimax-cn.json":"a96e31f0d0c50ea50ff4e26ce7729d9d84f27139a20587185e408268654e6d3d","minimax.json":"1a6ebdde8e89ea24c44da39480b9f96d46807d49f7ef943d64a2a12ad61918ff","mistral.json":"be618ca24b33f4699fc7ccf90aa747d9d886e57ab43700707b0a77639154b6b8","moonshotai-cn.json":"88c8343ec62fb19b169f71ed1b1bc9dfb7ab54f14c77b7ed2d230f998de5ab4b","moonshotai.json":"5485a0e821a48f8a4a6ba88e355d438abc12284332e0f94226f0c2c1b2d1c328","nvidia.json":"33f9b634600397d16da3ab597e6bde7dfd9f7324eacd2838d8c6b686765ce6e0","openai-codex.json":"ec7da388f63e4f0916622d2df98fa3138f5018f5df30f41761dbe7fcebd70ca5","openai.json":"032276f11f9477e1d69217a9c7631663f5da146855e933b98f64ed5cf454486c","opencode-go.json":"263f20c382ef4122477d39db865c7bfe9fa2be3a52924ea731dd99b733fa9b6d","opencode.json":"3a8c0439885078d2328991edff12191d69d2bbb568fa750e2634b061edb651a1","openrouter.json":"6ab2ca0d499283cdd4fe5cd6123f4ec1b24858e774fd196190db359c748622ed","qwen-token-plan-cn.json":"2e907a4c3d0926350323c9715ff6b9f031d5e227c6eb9024423ba3349c461f7d","qwen-token-plan-individual-cn.json":"72a15574e9107932c43c6053f607d0796d863751e8d04559ef316db775b50dd6","qwen-token-plan-individual.json":"1d1d654207c03032cdd334cd0a977764c9f915d456b6312d516f9b91133b7431","qwen-token-plan.json":"c42ea0328d18e5af63a981a975cfecd39d8515934739cb288e75b9b2b94997dd","radius.json":"896ea1a257bce4a42c93f32a25dca705ad35e09a72457b5351a916a45a61f1bd","together.json":"f27c646c85f9fb75e86f8c2ac2371a88f35d7ac81fc17f331aca6bc27064a8d2","typesafe.json":"631b03f70597ad656e8f45a393ab46bd4137459b9b499708ac3d5d9d9decd3f2","vercel-ai-gateway.json":"7f8d67dceb27558e95e7d14c5a63255a5184ba3f57591e81608e7478913c53d0","xai.json":"db408985a02980ba9d30f359b4f394a7d088cc75e26bd4bef30aecb43077771b","xiaomi-token-plan-ams.json":"6e53de9a0b64ed5950dfe0a2026259775f35a9f2ec7a549b2a57080aa16334a2","xiaomi-token-plan-cn.json":"509020570ebd48a65085756a5746cf200edc1ed784682b86b6ebe01d49e57ebd","xiaomi-token-plan-sgp.json":"909483a3a90e3c712e9a677d109e3cb6868aef4fa90a28ceb215935d4dbbd860","xiaomi.json":"65bc04b2ab6c9e97594de34bcea4ef7e45befd87901b4208d1ea4142b93f0561","zai-coding-cn.json":"4b08c8f5abceeefdf2610c70ce64e0eb3b732a359a7f58aed598ed8b112afe7c","zai.json":"f3501b9db226ed8b33afaa4b9c8a06f58bddb34c079b1ab52a871f912c7f6323","antigravity.json":"a27a8488cfcb309f31e7a68233707d8d9d432314d84b2c9de759d3ffee0c3d26"}}
+diff --git a/dist/providers/data/antigravity.json b/dist/providers/data/antigravity.json
+new file mode 100644
+index 0000000..2e44318
+--- /dev/null
++++ b/dist/providers/data/antigravity.json
+@@ -0,0 +1 @@
++{"antigravity":{"gemini-4-argon-low":{"id":"gemini-4-argon-low","name":"Gemini 4 Argon (Low)","api":"antigravity-acp","provider":"antigravity","reasoning":true,"input":["text","image"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":1048576,"maxTokens":65536,"type":"chat","baseUrl":"acp://local"},"gemini-4-argon-medium":{"id":"gemini-4-argon-medium","name":"Gemini 4 Argon (Medium)","api":"antigravity-acp","provider":"antigravity","reasoning":true,"input":["text","image"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":1048576,"maxTokens":65536,"type":"chat","baseUrl":"acp://local"},"gemini-4-argon-high":{"id":"gemini-4-argon-high","name":"Gemini 4 Argon (High)","api":"antigravity-acp","provider":"antigravity","reasoning":true,"input":["text","image"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":1048576,"maxTokens":65536,"type":"chat","baseUrl":"acp://local"},"gemini-3.8-flash-low":{"id":"gemini-3.8-flash-low","name":"Gemini 3.8 Flash (Low)","api":"antigravity-acp","provider":"antigravity","reasoning":true,"input":["text","image"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":1048576,"maxTokens":65536,"type":"chat","baseUrl":"acp://local"},"gemini-3.8-flash-medium":{"id":"gemini-3.8-flash-medium","name":"Gemini 3.8 Flash (Medium)","api":"antigravity-acp","provider":"antigravity","reasoning":true,"input":["text","image"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":1048576,"maxTokens":65536,"type":"chat","baseUrl":"acp://local"},"gemini-3.8-flash-high":{"id":"gemini-3.8-flash-high","name":"Gemini 3.8 Flash (High)","api":"antigravity-acp","provider":"antigravity","reasoning":true,"input":["text","image"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":1048576,"maxTokens":65536,"type":"chat","baseUrl":"acp://local"}}}
+\ No newline at end of file
