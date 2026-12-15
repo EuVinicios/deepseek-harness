@@ -7,7 +7,7 @@ import type { Entry, ModuleLoader, ModuleJob, ResolveResult } from '@deepseek-ai
 import type { Include } from '@deepseek-ai/cordis-plugin-include'
 import { FSWatcher, watch, type ChokidarOptions } from 'chokidar'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import {
   readProfileManifest, readProfilePatches, recomposeProfile, PROFILE_PATCH_FILENAME, type RuntimeResolution,
 } from '@deepseek-ai/dsh-app-boot'
@@ -235,7 +235,9 @@ class Hmr extends Service {
    * Changes from externals will always trigger a full reload.
    * Externals are the dependency tree of the CLI worker entry point.
    */
-  private externals!: Set<string>
+  private externals = new Set<string>()
+  /** Fills {@link externals} once from the entry point's graph on first use, keeping seeded entries. */
+  private collectExternals!: () => Promise<Set<string>>
 
   /**
    * Files that should be reloaded (accepted changes).
@@ -356,6 +358,10 @@ class Hmr extends Service {
     const mainJob = this.mainJob()
     let host: Promise<Set<string>> | undefined
     this.hostModules = () => host ??= mainJob === undefined ? Promise.resolve(new Set()) : loadDependencies(mainJob, new Set(), true)
+    // Both graphs are stable until the first post-ready change, so the first dispatched change
+    // can collect them without delaying this service's start.
+    let external: Promise<Set<string>> | undefined
+    this.collectExternals = () => external ??= mainJob === undefined ? Promise.resolve(new Set()) : loadDependencies(mainJob)
     yield async () => {
       this.closing = true
       await this.watcher?.close()
@@ -390,18 +396,31 @@ class Hmr extends Service {
         canonicalFiles.add(canonical)
         return true
       })
-      let lastInputs: string | undefined
+      const manifestBundles = (): string => JSON.stringify(readProfileManifest('dsh', profile.dir).dsh?.profile?.bundles ?? [])
+      const patchContents = (): (string | null)[] => patchFiles.map((filename) => {
+        try { return readFileSync(filename, 'utf8') }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+          throw error
+        }
+      })
       let lastBundles = JSON.stringify(profile.startedBundles)
+      // Initial watcher events replay files the profile parsed, so recording the parsed state here
+      // keeps an unchanged boot from reconciling again. A file written inside this process's lifetime
+      // (edited between the boot parse and this registration) or a manifest that already differs from
+      // the started bundles keeps its first refresh, as before.
+      const startedAt = Date.now() - process.uptime() * 1000
+      const writtenDuringBoot = (filename: string): boolean => {
+        try { return statSync(filename).mtimeMs >= startedAt } catch (error) {
+          return (error as NodeJS.ErrnoException).code !== 'ENOENT'
+        }
+      }
+      let lastInputs = lastBundles === manifestBundles() && !patchFiles.some(writtenDuringBoot)
+        ? JSON.stringify([manifestBundles(), ...patchContents()]) : undefined
       const refresh = async (manifestOnly: boolean): Promise<void> => {
-        const bundles = JSON.stringify(readProfileManifest('dsh', profile.dir).dsh?.profile?.bundles ?? [])
+        const bundles = manifestBundles()
         if (manifestOnly && bundles === lastBundles) return
-        const inputs = JSON.stringify([bundles, ...patchFiles.map((filename) => {
-          try { return readFileSync(filename, 'utf8') }
-          catch (error) {
-            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
-            throw error
-          }
-        })])
+        const inputs = JSON.stringify([bundles, ...patchContents()])
         if (inputs === lastInputs) return
         const { warnings, pending, restartReason } = await this.reconcileProfile()
         if (restartReason !== undefined) this.ctx.logger.warn('restart required: %s', restartReason)
@@ -410,6 +429,7 @@ class Hmr extends Service {
         lastBundles = bundles
         for (const diagnostic of warnings) this.ctx.logger.warn(diagnostic)
       }
+      // Registration order matters to consumers that address these watches positionally.
       for (const filename of patchFiles) await this.watchConfig(filename, () => refresh(false))
       await this.watchConfig(manifestPath, () => refresh(true))
     }
@@ -425,14 +445,6 @@ class Hmr extends Service {
     const match = picomatch(ignored)
     const watchBaseDir = realpathSync(this.baseDir)
 
-    // Collect externals before opening the watcher so every post-ready change
-    // is observed by listeners that already have their classification state.
-    if (mainJob) {
-      this.externals = await loadDependencies(mainJob)
-    } else {
-      this.externals = new Set()
-    }
-
     this.watcher = watch(root, {
       ...this.config,
       cwd: watchBaseDir,
@@ -444,6 +456,7 @@ class Hmr extends Service {
     const dispatch = this.ctx.debounce(() => {
       void this.runExclusive(async () => {
         if (!await this.applicationReady) return
+        await this.ensureExternals()
         const batch = [...changed]
         changed.clear()
         const includes = new Set<Include>()
@@ -525,6 +538,11 @@ class Hmr extends Service {
     return Array.prototype.map.call(linked, (job: ModuleJob) => job.url) as string[]
   }
 
+  /** Load the entry point's dependency tree into {@link externals} once; seeded and loaded entries both stay. */
+  private async ensureExternals(): Promise<void> {
+    for (const url of await this.collectExternals()) this.externals.add(url)
+  }
+
   /**
    * Classify changed files into accepted (should reload) and declined (should not).
    *
@@ -535,6 +553,7 @@ class Hmr extends Service {
   private async analyzeChanges() {
     const pending: string[] = []
 
+    await this.ensureExternals()
     this.accepted = new Set(this.stashed)
     this.declined = new Set(this.externals)
 

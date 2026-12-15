@@ -1,6 +1,19 @@
 /** Electron Node-mode startup, with private shell launchers scoped to package installation. */
 
-import { delimiter } from 'node:path'
+import { homedir } from 'node:os'
+import { delimiter, join } from 'node:path'
+
+/**
+ * The directory this runtime records its V8 compile cache in. Node 24 namespaces entries by ABI
+ * hash inside the directory, so the Electron processes and the bundled primary-runtime Node share
+ * it without colliding; the launcher exports the same path for the main process's own startup.
+ * @param environment - Caller environment; an explicit `NODE_COMPILE_CACHE` wins.
+ * @returns Compile-cache directory for `NODE_COMPILE_CACHE`.
+ */
+export function resolveNodeCompileCache(environment: NodeJS.ProcessEnv): string {
+  return environment.NODE_COMPILE_CACHE
+    ?? join(environment.XDG_CACHE_HOME ?? join(homedir(), '.cache'), 'dsh', 'node-compile-cache')
+}
 
 /**
  * Select Electron's Node mode and the shell launcher used by package scripts.
