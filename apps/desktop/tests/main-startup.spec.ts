@@ -81,7 +81,8 @@ const harness = await vi.hoisted(async () => {
   const readLoginShell = async (base: NodeJS.ProcessEnv) => ({
     environment: { ...base, DSH_TEST_LOGIN_SHELL: 'login' }, failures: [{ shell: '/account/shell', reason: 'timeout' }],
   })
-  const loginShell = vi.fn((base: NodeJS.ProcessEnv, _config: unknown, _options: { signal?: AbortSignal }) => readLoginShell(base))
+  const loginShell = vi.fn((base: NodeJS.ProcessEnv, _config: unknown, _cacheFile: unknown,
+    _options: { signal?: AbortSignal }) => readLoginShell(base))
   const updateCheck = vi.fn(async (_manual?: boolean): Promise<DesktopUpdateState> => updateState)
   const updateDownload = vi.fn(async (_version: string, _revision?: number): Promise<DesktopUpdateState> => updateState)
   const updateInstall = vi.fn(async (_version: string, _revision?: number): Promise<DesktopUpdateState> => updateState)
@@ -373,6 +374,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 vi.mock('../src/login-shell-environment.ts', async importOriginal => ({
   ...await importOriginal<typeof import('../src/login-shell-environment.ts')>(),
   readDesktopLoginShellEnvironment: harness.loginShell,
+  readCachedDesktopLoginShellEnvironment: harness.loginShell,
 }))
 vi.mock('../src/runtime-tree.ts', () => ({ readDesktopRuntime: () => ({ release: { version: '1.0.0' } }) }))
 vi.mock('../src/paths.ts', () => ({ resolveDesktopPaths: () => ({ profile: 'desktop-test-profile' }) }))
@@ -537,13 +539,13 @@ afterEach(async () => {
 })
 
 describe('desktop main startup', () => {
-  it('starts the packaged Linux Host with Electron Node mode and the archived dsh directory', async () => {
+  it('starts the packaged Linux Host with bundled Node and the unpacked dsh directory', async () => {
     vi.stubGlobal('process', { ...process, platform: 'linux' })
     harness.app.isPackaged = true
     await readyForUpdate()
     expect(harness.hosts[0]).toMatchObject({
-      node: process.execPath,
-      runtime: join('desktop-test-app', 'dsh'),
+      node: join('desktop-test-resources', 'runtime', 'primary-runtime', 'dependencies', 'node', 'bin', 'node'),
+      runtime: join('desktop-test-resources', 'app.asar.unpacked', 'dsh'),
     })
   })
 
@@ -909,7 +911,7 @@ describe('desktop main startup', () => {
     const visible = menu.filter(item => item.visible !== false)
     expect(visible.map(item => item.role === 'quit' ? 'quit' : item.label ?? item.type)).toEqual([
       messages.aboutMenu, 'separator', messages.settingsMenu, 'separator', messages.checkUpdatesMenu,
-      ...platform === 'linux' ? [] : [messages.cliCommandMenu],
+      messages.cliCommandMenu,
       'separator', ...packaged ? [] : [messages.reloadPageMenu, messages.restartAppHostMenu],
       messages.toggleDevToolsMenu, 'separator',
       ...platform === 'darwin' ? [messages.hideApplication, messages.hideOtherApplications, messages.showAllApplications, 'separator'] : [],
@@ -934,8 +936,7 @@ describe('desktop main startup', () => {
     harness.ipcOn.mock.calls.find(([channel]) => channel === DESKTOP_IPC.localeChanged)![1](
       { sender, senderFrame: sender.mainFrame }, nextLocale,
     )
-    const refreshed = platform === 'win32' ? applicationMenuItems()
-      : harness.menu.mock.lastCall![0][0]!.submenu as MenuItemConstructorOptions[]
+    const refreshed = applicationMenuItems()
     expect(refreshed.filter(item => item.role === 'toggleDevTools' && item.visible !== false)).toEqual([
       { role: 'toggleDevTools', label: nextLocale === 'en' ? en.toggleDevToolsMenu : zh.toggleDevToolsMenu },
     ])
@@ -1527,7 +1528,7 @@ describe('desktop main startup', () => {
     const application = template[0]!.submenu as MenuItemConstructorOptions[]
     expect(application.filter(item => item.visible !== false).map(describeItem)).toEqual(platform === 'darwin'
       ? ['about', 'separator', en.settingsMenu, 'separator', en.checkUpdatesMenu, en.cliCommandMenu, 'separator', 'toggleDevTools', 'separator', 'hide', 'hideOthers', 'unhide', 'separator', 'quit']
-      : ['about', 'separator', en.settingsMenu, 'separator', en.checkUpdatesMenu, 'separator', 'toggleDevTools', 'separator', 'quit'])
+      : ['about', 'separator', en.settingsMenu, 'separator', en.checkUpdatesMenu, en.cliCommandMenu, 'separator', 'toggleDevTools', 'separator', 'quit'])
     expect(harness.menu.setApplicationMenu).toHaveBeenCalledOnce()
   })
 
@@ -1828,6 +1829,9 @@ describe('desktop main startup', () => {
   async function readyWorkspace() {
     const host = await readyForUpdate()
     await Promise.resolve(invoke(DESKTOP_IPC.boot))
+    // The boot response resumes the document before the reveal finishes; the workspace is only
+    // ready once the started window has shown.
+    await harness.windows[0]!.shown.promise
     return host
   }
 
@@ -2152,7 +2156,11 @@ describe('desktop main startup', () => {
     vi.stubEnv('DSH_DESKTOP_UPDATE_CHECK_JITTER', '0')
     harness.updateCheck.mockResolvedValue({ phase: 'error', failedOperation: 'check', message: 'offline' })
     const host = await readyForUpdate()
-    await vi.advanceTimersByTimeAsync(0)
+    // The first check waits out Host startup before it runs.
+    expect(harness.updateCheck).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(9_999)
+    expect(harness.updateCheck).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
     expect(harness.updateCheck).toHaveBeenCalledOnce()
     await vi.advanceTimersByTimeAsync(1999)
     harness.windows[0]!.emit('focus')
@@ -3148,7 +3156,7 @@ describe('desktop main startup', () => {
     expect(harness.hosts[0]!.options.environment?.DSH_TEST_LOGIN_SHELL).toBe('login')
     harness.hosts[0]!.ready.resolve()
     await Promise.all([boot, harness.navigated.promise])
-    const { signal } = harness.loginShell.mock.calls[0]![2]
+    const { signal } = harness.loginShell.mock.calls[0]![3]
     expect(signal?.aborted).toBe(false)
     harness.app.emit('will-quit')
     expect(signal?.aborted).toBe(true)
@@ -3246,14 +3254,14 @@ describe('desktop main startup', () => {
     await harness.hostStarted.promise
     const host = harness.hosts[0]!
     host.fetch.mockReturnValueOnce(preferences.promise)
-    const startup = expect(Promise.resolve(invoke(DESKTOP_IPC.boot))).rejects.toThrow('Desktop Host is unavailable')
+    // The boot response resolves once the Host is ready; a later backend failure surfaces
+    // through recovery, which must stay visible while the preference read hangs.
     host.ready.resolve()
     await vi.waitFor(() => { expect(host.fetch).toHaveBeenCalledOnce() })
     host.exited.resolve()
     host.options.onFailure!(new Error('backend exited during startup preferences'))
     await harness.dialogShown.promise
     preferences.resolve(Response.json({ hasApiKey: true, localePreference: null }))
-    await startup
     expect(harness.windows[0]!.urls).not.toContain('http://127.0.0.1:3080/')
     const failureDialog = harness.dialog.showMessageBox.mock.calls[0]![0] as { detail: string }
     expect(failureDialog.detail).toContain('backend exited during startup preferences')
@@ -3289,6 +3297,8 @@ it.each(['failed', 'expired'] as const)('focuses DSH once when browser authoriza
   harness.hosts[0]!.ready.resolve()
   await Promise.resolve(invoke(DESKTOP_IPC.boot))
   const window = harness.windows[0]!
+  // The boot response resolves before the reveal; the workspace state below assumes it entered.
+  await window.shown.promise
   window.focus.mockClear()
   const state: AccountView = {
     status: 'signed-out', links: { usageUrl: 'https://platform.deepseek.com/usage', topUpUrl: 'https://platform.deepseek.com/top_up' },

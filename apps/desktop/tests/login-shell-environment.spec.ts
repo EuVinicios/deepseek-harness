@@ -1,10 +1,10 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import {
-  loginShellCandidates, mergeLoginShellEnvironment, parseLoginShellOutput, readDesktopLoginShellEnvironment,
-  resolveDesktopLoginShellConfig,
+  loginShellCandidates, mergeLoginShellEnvironment, parseLoginShellOutput, readCachedDesktopLoginShellEnvironment,
+  readDesktopLoginShellEnvironment, resolveDesktopLoginShellConfig,
 } from '../src/login-shell-environment.ts'
 
 const account = vi.hoisted(() => ({ userInfo: vi.fn() }))
@@ -63,6 +63,74 @@ describe('loginShellCandidates', () => {
   it('uses only system shells when the account record is unreadable', () => {
     account.userInfo.mockImplementationOnce(() => { throw new Error('ENOENT: no such user') })
     expect(loginShellCandidates()).toEqual(['/bin/zsh', '/bin/bash', '/bin/sh'])
+  })
+})
+
+describe.skipIf(process.platform === 'win32')('readCachedDesktopLoginShellEnvironment on POSIX', () => {
+  const sentinel = (): string => join(directory, 'probe-ran')
+  /** A stand-in shell that records each run in a sentinel file before exporting its variables. */
+  const probing = (variables: string): string =>
+    shell('cached', `touch '${sentinel()}'\n${variables}`)
+
+  it('writes the cache on success and serves the next launch without running a shell', async () => {
+    const failing = shell('failing', 'exit 3')
+    const candidates = [failing, probing('export FROM=working')]
+    const cacheFile = join(directory, 'login-shell-cache.json')
+    const first = await readCachedDesktopLoginShellEnvironment({ PATH: '/usr/bin:/bin' }, config, cacheFile, { platform: 'linux', shells: candidates })
+    expect(first.environment.FROM).toBe('working')
+    expect(first.failures).toEqual([{ shell: failing, reason: 'exit 3' }])
+    expect(existsSync(sentinel())).toBe(true)
+    rmSync(sentinel())
+    const second = await readCachedDesktopLoginShellEnvironment({ PATH: '/usr/bin:/bin' }, config, cacheFile, { platform: 'linux', shells: candidates })
+    expect(second.environment.FROM).toBe('working')
+    expect(second.failures).toEqual([{ shell: failing, reason: 'exit 3' }])
+    expect(existsSync(sentinel())).toBe(false)
+    // A malformed cache reads as a miss and the probe runs again.
+    writeFileSync(cacheFile, '{ truncated')
+    const third = await readCachedDesktopLoginShellEnvironment({ PATH: '/usr/bin:/bin' }, config, cacheFile, { platform: 'linux', shells: candidates })
+    expect(third.environment.FROM).toBe('working')
+    expect(existsSync(sentinel())).toBe(true)
+  })
+
+  it('re-merges cached shell variables onto each launch environment', async () => {
+    const cacheFile = join(directory, 'login-shell-cache.json')
+    const probe = probing('export FROM=shell DSH_HOME=/shell')
+    await readCachedDesktopLoginShellEnvironment({ PATH: '/usr/bin', DSH_HOME: '/launch' }, config, cacheFile, { platform: 'linux', shells: [probe] })
+    const cached = JSON.parse(readFileSync(cacheFile, 'utf8')) as { variables: Record<string, string> }
+    // The cache keeps the shell's own variables; launcher-owned names stay out of it.
+    expect(cached.variables).toEqual({ FROM: 'shell' })
+    rmSync(sentinel())
+    const relaunch = await readCachedDesktopLoginShellEnvironment({ PATH: '/usr/bin', DSH_HOME: '/other' }, config, cacheFile, { platform: 'linux', shells: [probe] })
+    expect(relaunch.environment).toMatchObject({ FROM: 'shell', DSH_HOME: '/other' })
+    expect(existsSync(sentinel())).toBe(false)
+  })
+
+  it('re-reads when the recorded profile signature changes', async () => {
+    const cacheFile = join(directory, 'login-shell-cache.json')
+    await readCachedDesktopLoginShellEnvironment({ PATH: '/usr/bin' }, config, cacheFile, { platform: 'linux', shells: [probing('export FROM=first')] })
+    rmSync(sentinel())
+    const entry = JSON.parse(readFileSync(cacheFile, 'utf8')) as { signature: string; version: number }
+    writeFileSync(cacheFile, JSON.stringify({ ...entry, signature: `${entry.signature}-changed` }))
+    const second = await readCachedDesktopLoginShellEnvironment({ PATH: '/usr/bin' }, config, cacheFile, { platform: 'linux', shells: [probing('export FROM=first')] })
+    expect(second.environment.FROM).toBe('first')
+    expect(existsSync(sentinel())).toBe(true)
+    // The rewrite refreshes the recorded signature, so the next launch serves from the cache again.
+    rmSync(sentinel())
+    const third = await readCachedDesktopLoginShellEnvironment({ PATH: '/usr/bin' }, config, cacheFile, { platform: 'linux', shells: [probing('export FROM=first')] })
+    expect(third.environment.FROM).toBe('first')
+    expect(existsSync(sentinel())).toBe(false)
+  })
+
+  it('caches nothing when every candidate fails', async () => {
+    const cacheFile = join(directory, 'login-shell-cache.json')
+    const failing = shell('failing', 'exit 3')
+    const base = { PATH: '/usr/bin:/bin' }
+    const first = await readCachedDesktopLoginShellEnvironment(base, config, cacheFile, { platform: 'linux', shells: [failing] })
+    expect(first.environment).toBe(base)
+    expect(existsSync(cacheFile)).toBe(false)
+    const second = await readCachedDesktopLoginShellEnvironment(base, config, cacheFile, { platform: 'linux', shells: [failing] })
+    expect(second.environment).toBe(base)
+    expect(second.failures).toEqual([{ shell: failing, reason: 'exit 3' }])
   })
 })
 

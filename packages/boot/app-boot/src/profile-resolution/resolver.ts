@@ -440,6 +440,14 @@ class MovedDirectories {
   }
 
   /**
+   * Whether any previous directory is recorded. Startup publishes a resolution whose packages have
+   * not moved, so every relocation can skip its URL and path conversions while the table stays empty.
+   */
+  get any(): boolean {
+    return this.targets.size > 0
+  }
+
+  /**
    * The same file below the current directory when it exists, for a file below a previous directory that an importer
    * outside that directory selected. An importer inside the previous directory keeps its own package's files. The
    * innermost previous directory decides.
@@ -531,6 +539,11 @@ class ResolutionRouter {
    */
   relocate(filename: string, parent: string | undefined): string {
     return this.moved.relocate(filename, parent)
+  }
+
+  /** Whether any move is recorded; with an empty table every relocation is a no-op. */
+  get relocating(): boolean {
+    return this.moved.any
   }
 
   /** Whether a module path has an interception layer: it lies in the profiles tree, the active profile, or a linked root. */
@@ -917,6 +930,9 @@ export function installRuntimeInterception(
     // Node's last real-path step, for routed and native requests alike, may follow a link it resolved earlier.
     const relocate = (result: ResolveResult, parent: string | undefined): ResolveResult => {
       if (!result.url.startsWith('file:')) return result
+      // Without a recorded move, no resolved file can be stale; skip the URL conversions every
+      // resolution pays otherwise.
+      if (!router.relocating) return result
       const url = new URL(result.url)
       const filename = fileURLToPath(url)
       const relocated = router.relocate(filename, parent?.startsWith('file:') === true ? fileURLToPath(parent) : undefined)
@@ -1070,7 +1086,7 @@ export function installRuntimeInterception(
   }
   const relocatedFilename: CommonJsModule['_resolveFilename'] = (request, parent, main, options) => {
     const filename = wrappedFilename(request, parent, main, options)
-    return isAbsolute(filename) ? router.relocate(filename, parent?.filename ?? undefined) : filename
+    return router.relocating && isAbsolute(filename) ? router.relocate(filename, parent?.filename ?? undefined) : filename
   }
   cjs._resolveFilename = relocatedFilename
 

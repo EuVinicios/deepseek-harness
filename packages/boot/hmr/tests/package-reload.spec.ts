@@ -1,5 +1,5 @@
 /** Profile reconciliation replaces plugins whose installed package files changed, through a real Loader and Node cache. */
-import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import NodeModule, { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
@@ -154,8 +154,11 @@ async function fixture(bundles = ['addon', 'other'], before?: (home: string, dir
     manifest.dsh = { profile: { bundles } }
     writeFileSync(join(dir, 'package.json'), JSON.stringify(manifest))
   }
-  /** Deliver a change of the profile patch file to HMR's own watch and wait for its recomposition. */
+  /** Deliver a content change of the profile patch file to HMR's own watch and wait for its recomposition. */
   const editPatch = async () => {
+    // A watch refresh reconciles only when the watched inputs change, so the synthetic
+    // delivery edits the file first: a trailing newline keeps every parsed row intact.
+    appendFileSync(profile.patchPath, '\n')
     // Each configuration watch ignores paths other than its own file.
     for (const watcher of watchers.slice(firstWatcher)) watcher.emit('change', profile.patchPath)
     await vi.waitFor(async () => { await ctx.hmr.runExclusive(async () => {}) })

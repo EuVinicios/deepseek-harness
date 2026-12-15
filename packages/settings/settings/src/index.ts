@@ -277,7 +277,10 @@ export class SettingsForms extends Service {
   }
 
   private invalidate(): void {
-    if (this.scheduled || this.closed) return
+    // Before any describe() read, a refresh would only build revision state no consumer is
+    // waiting for; plugin configuration calls reach here during startup, and the first read
+    // builds it afresh.
+    if (this.revisions.size === 0 || this.scheduled || this.closed) return
     this.scheduled = true
     queueMicrotask(() => {
       this.scheduled = false
